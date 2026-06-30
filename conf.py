@@ -209,6 +209,11 @@ else:
     ]
 extensions.append('sphinx.ext.graphviz' if shutil.which('dot') else 'graphviz_placeholder')
 
+# When building a single PDF of the whole documentation (`sphinx-build -t fullpdf -b latex`),
+# convert SVG images to PNG since LaTeX cannot embed SVG directly.
+if tags.has('fullpdf'):
+    extensions.append('sphinx.ext.imgconverter')
+
 todo_include_todos = False
 
 intersphinx_mapping = {
@@ -363,6 +368,51 @@ latex_documents = [
      'Termos Gerais de Venda Odoo', '', 'howto'),
 ]
 
+# When the `fullpdf` tag is set (`sphinx-build -t fullpdf -b latex`), build a single PDF of the
+# whole documentation rooted at the master toctree instead of only the legal contracts.
+if tags.has('fullpdf'):
+    latex_documents = [
+        ('index', 'odoo_documentation.tex', 'Documentation Odoo 19', 'Odoo S.A.', 'manual'),
+    ]
+    # The documentation uses many Unicode UI glyphs (arrows, emoji-like symbols). XeLaTeX renders
+    # Unicode natively (no per-character setup) and handles the large document's memory better than
+    # pdfLaTeX, so use it for the whole-documentation PDF.
+    latex_engine = 'xelatex'
+
+    # A few pages nest bullet/numbered lists deeper than LaTeX's built-in 6-level limit, which
+    # raises "Too deeply nested". Use enumitem to lift the limit and define labels for every level.
+    latex_elements = dict(latex_elements)
+    latex_elements['preamble'] = latex_elements.get('preamble', '') + r'''
+\usepackage{enumitem}
+\setlistdepth{12}
+\renewlist{itemize}{itemize}{12}
+\setlist[itemize,1]{label=\textbullet}
+\setlist[itemize,2]{label=\textendash}
+\setlist[itemize,3]{label=\textasteriskcentered}
+\setlist[itemize,4]{label=\textperiodcentered}
+\setlist[itemize,5]{label=\textbullet}
+\setlist[itemize,6]{label=\textendash}
+\setlist[itemize,7]{label=\textasteriskcentered}
+\setlist[itemize,8]{label=\textperiodcentered}
+\setlist[itemize,9]{label=\textbullet}
+\setlist[itemize,10]{label=\textendash}
+\setlist[itemize,11]{label=\textasteriskcentered}
+\setlist[itemize,12]{label=\textperiodcentered}
+\renewlist{enumerate}{enumerate}{12}
+\setlist[enumerate,1]{label=\arabic*.}
+\setlist[enumerate,2]{label=\alph*.}
+\setlist[enumerate,3]{label=\roman*.}
+\setlist[enumerate,4]{label=\Alph*.}
+\setlist[enumerate,5]{label=\arabic*.}
+\setlist[enumerate,6]{label=\alph*.}
+\setlist[enumerate,7]{label=\roman*.}
+\setlist[enumerate,8]{label=\Alph*.}
+\setlist[enumerate,9]{label=\arabic*.}
+\setlist[enumerate,10]{label=\alph*.}
+\setlist[enumerate,11]{label=\roman*.}
+\setlist[enumerate,12]{label=\Alph*.}
+'''
+
 # List of languages that have legal translations (excluding EN). The keys must be in
 # `languages_names`. These translations will have a link to their versions of the legal
 # contracts, instead of the default EN one. The main legal documents are not part of the
@@ -441,6 +491,61 @@ def setup(app):
         docutils.parsers.rst.directives.tables.CSVTable,
     ):
         patch(to_patch)
+
+    # The custom Odoo directives only register HTML visitors. When building a single PDF of the
+    # whole documentation (`-t fullpdf`), give their nodes passthrough LaTeX visitors so their
+    # content still flows into the PDF instead of aborting the LaTeX build on unknown nodes.
+    if tags.has('fullpdf'):
+        def _latex_passthrough(self, node):
+            pass
+
+        from cards import Div, A, Span, H4
+        from spoilers import Container, Header, Button
+        from custom_admonitions import example, exercise, DfnSpan
+        from html_domain import (
+            div, address, mark, insert, delete, strikethrough, underline,
+            small, kbd, var, samp, cite,
+        )
+        for custom_node in (
+            Div, A, Span, H4,
+            Container, Header, Button,
+            example, exercise, DfnSpan,
+            div, address, mark, insert, delete, strikethrough, underline,
+            small, kbd, var, samp, cite,
+        ):
+            app.add_node(
+                custom_node, override=True,
+                latex=(_latex_passthrough, _latex_passthrough),
+            )
+
+        # Some math directives contain content that is invalid once Sphinx wraps it for LaTeX:
+        #   - literal currency `$` (e.g. `\frac{$80}{8}`) toggles math mode,
+        #   - literal `%` (e.g. `7.67%`) starts a LaTeX comment and eats the rest of the line,
+        #   - a redundant `\begin{equation}` wrapper nests illegally inside Sphinx's own
+        #     `equation*`/`split` wrapper.
+        # Sanitize every math node right before writing, independently of the language so it also
+        # covers translated formulas.
+        import re as _re
+        from docutils import nodes as _du_nodes
+
+        def _sanitize_math(latex):
+            # Drop the redundant top-level equation wrapper (Sphinx already wraps display math).
+            latex = _re.sub(r'\\(?:begin|end)\{equation\*?\}', '', latex)
+            # Escape characters that are literal here but special in LaTeX math mode.
+            latex = _re.sub(r'(?<!\\)%', r'\\%', latex)
+            latex = _re.sub(r'(?<!\\)\$', r'\\$', latex)
+            return latex
+
+        def _sanitize_math_nodes(app_, doctree, docname):
+            if getattr(app_.builder, 'format', '') != 'latex':
+                return
+            for math_node in (list(doctree.traverse(_du_nodes.math))
+                              + list(doctree.traverse(_du_nodes.math_block))):
+                for text_node in list(math_node.traverse(_du_nodes.Text)):
+                    sanitized = _sanitize_math(str(text_node))
+                    if sanitized != str(text_node):
+                        text_node.parent.replace(text_node, _du_nodes.Text(sanitized))
+        app.connect('doctree-resolved', _sanitize_math_nodes)
 
 
 def _generate_alternate_urls(app, pagename, templatename, context, doctree):
